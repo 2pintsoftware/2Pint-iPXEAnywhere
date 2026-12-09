@@ -7,13 +7,15 @@
   Performs the following checks:
   - 2PXE service installation, start type, and running status
   - 2PXE UDP port listeners (67, 69, 4011)
-  - 2PXE HTTPS port detection via http.sys
+  - 2PXE HTTPS port detection via http.sys (2Pint.2pxe.Service) or TCP listeners (TwoPint.TwoPxe.Service / Kestrel)
   - 2Pint root certificate presence in Trusted Root store (with optional install)
   - SSL certificate bindings and trust chain validation for 2PXE ports
+    (netsh http sslcert for http.sys, TLS handshake on port 8050 for Kestrel)
   - iPXE Anywhere WebService installation, start type, and running status
   - iPXE WS UDP port 516 (SYSLOG) listener
-  - iPXE WS HTTPS port detection via http.sys (8051, 8052)
+  - iPXE WS HTTPS port detection via http.sys (iPXEAnywhere.Service) or TCP listeners (TwoPint.iPXEAnywhere.Service / Kestrel)
   - SSL certificate bindings and trust chain validation for iPXE ports
+    (netsh http sslcert for http.sys, TLS handshake on ports 8051/8052 for Kestrel)
   - 2PXE and iPXE event logs for errors and warnings (last 48 hours or since service start)
   - Exports event log issues to text files in the script directory
   - Firewall rules for 2PXE (ports 67, 69, 4011, 8050) and iPXE (ports 8051, 8052)
@@ -29,7 +31,9 @@
     - 2024-06-26 - Updated to check for any HTTPS ports the services are listening on instead of just default ports
                  - Verify SSL certificates bound to 2PXE/iPXE HTTPS ports and their trust chain to the 2Pint root certificate
     - 2026-09-11 DP - updated for 2PXE and iPXE WS 4.x
-
+    - 2026-11-26 DP - updated to check for 4.x Kestrel-hosted services and perform TLS handshake to retrieve certificates;
+                        updated check for 2PXE and iPXE WS firewall rules for 4.x
+    
 .EXAMPLE
     Invoke-2PXETroubleshooter.ps1
 
@@ -59,6 +63,94 @@ Function Write-Result {
 	
 }
 #Write-Result "Test" -LogLevel 3
+
+Function Get-TlsServerCertificate {
+    # Performs a TLS handshake and returns the certificate the server presents (used for Kestrel-hosted endpoints)
+    param (
+        [Parameter(Mandatory = $true)]
+        [int]$Port,
+
+        [Parameter()]
+        [string]$ComputerName,
+
+        [Parameter()]
+        [int]$TimeoutMs = 5000
+    )
+
+    if (-not $ComputerName) {
+        # Use the FQDN so the connection works for wildcard and IP-specific bindings and SNI matches the server name
+        $ComputerName = try { [System.Net.Dns]::GetHostEntry($env:COMPUTERNAME).HostName } catch { $env:COMPUTERNAME }
+    }
+
+    $tcpClient = New-Object System.Net.Sockets.TcpClient
+    try {
+        $connect = $tcpClient.BeginConnect($ComputerName, $Port, $null, $null)
+        if (-not $connect.AsyncWaitHandle.WaitOne($TimeoutMs)) {
+            throw "Timed out connecting to $($ComputerName):$Port"
+        }
+        $tcpClient.EndConnect($connect)
+        $tcpClient.ReceiveTimeout = $TimeoutMs
+        $tcpClient.SendTimeout = $TimeoutMs
+
+        # Accept any certificate - trust is validated separately against the 2Pint root
+        $validationCallback = [System.Net.Security.RemoteCertificateValidationCallback] { param($s, $c, $ch, $e) $true }
+        $sslStream = New-Object System.Net.Security.SslStream($tcpClient.GetStream(), $false, $validationCallback)
+        try {
+            $sslStream.AuthenticateAsClient($ComputerName)
+            if (-not $sslStream.RemoteCertificate) {
+                throw "No certificate presented by $($ComputerName):$Port"
+            }
+            return New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($sslStream.RemoteCertificate)
+        }
+        finally {
+            $sslStream.Dispose()
+        }
+    }
+    finally {
+        $tcpClient.Close()
+    }
+}
+
+Function Test-2PintCertificateTrust {
+    # Builds the chain for a certificate and reports whether it chains to the 2Pint root certificate
+    param (
+        [Parameter(Mandatory = $true)]
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Port,
+
+        [Parameter()]
+        $RootCert
+    )
+
+    if (-not $RootCert) {
+        Write-Result "   - Cannot verify trust chain for port $Port, 2Pint root certificate not available" -LogLevel 2
+        return
+    }
+
+    $rootThumbprints = @($RootCert | ForEach-Object { $_.Thumbprint })
+    $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+    $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+    $chainBuilt = $chain.Build($Certificate)
+    $trustedByRoot = $false
+    foreach ($element in $chain.ChainElements) {
+        if ($element.Certificate.Thumbprint -in $rootThumbprints) {
+            $trustedByRoot = $true
+            break
+        }
+    }
+    if ($trustedByRoot) {
+        Write-Result "   - Port $Port certificate is trusted by the 2Pint root certificate"
+        Write-Result "   - Certificate Name: $($Certificate.Subject), Issuer: $($Certificate.Issuer), Expiration: $($Certificate.NotAfter)"
+    }
+    else {
+        Write-Result "   - Port $Port certificate is NOT trusted by the 2Pint root certificate" -LogLevel 3
+        if (-not $chainBuilt) {
+            Write-Result "   - Certificate chain errors: $($chain.ChainStatus | ForEach-Object { $_.StatusInformation })" -LogLevel 3
+        }
+    }
+}
 
 #Get what process is listnening on specified ports for http.sys
 $netshResult = Invoke-Command { netsh http show servicestate view=requestq verbose=no }
@@ -143,21 +235,33 @@ if ($2PXEPortChecks) {
         Write-Result "   - Nothing listening on UDP port 4011" -LogLevel 2
     }
 
-    #Get process from http.sys - find what HTTPS ports the 2PXE service is listening on
-    $2pxeProcess = Get-Process -Name "2Pint.2pxe.Service","TwoPint.TwoPxe.Service" -ErrorAction SilentlyContinue
+    #Find what HTTPS ports the 2PXE service is listening on
+    # 2Pint.2pxe.Service (3.x) registers its HTTPS URLs with http.sys
+    # TwoPint.TwoPxe.Service (4.x) hosts HTTPS in Kestrel, which does not use http.sys
+    $2pxeProcess = Get-Process -Name "2Pint.2pxe.Service","TwoPint.TwoPxe.Service" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $2pxeIsKestrel = $false
     $2pxeHttpsPorts = @()
     if ($2pxeProcess) {
-        foreach ($block in $netshblocks) {
-            if ($block -match "HTTPS://") {
-                # Extract process ID from the Processes section
-                $pidMatch = [regex]::Match($block, 'ID:\s+(\d+),\s+image:.*?2Pint\.2pxe\.Service')
-                # Extract all HTTPS URLs from Registered URLs section
-                $urlMatches = [regex]::Matches($block, 'HTTPS://[^/]+:(\d+)/')
-                
-                # If we found our process ID and our URLs exist, extract the ports
-                if ($pidMatch.Success -and $urlMatches.Count -gt 0) {
-                    foreach ($urlMatch in $urlMatches) {
-                        $2pxeHttpsPorts += $urlMatch.Groups[1].Value
+        if ($2pxeProcess.Name -eq "TwoPint.TwoPxe.Service") {
+            $2pxeIsKestrel = $true
+            Write-Result "   - 2PXE Service process is $($2pxeProcess.Name) (Kestrel), checking TCP listeners"
+            $2pxeHttpsPorts = @(Get-NetTCPConnection -State Listen -OwningProcess $2pxeProcess.Id -ErrorAction SilentlyContinue |
+                Select-Object -ExpandProperty LocalPort -Unique | Sort-Object | ForEach-Object { "$_" })
+        }
+        else {
+            Write-Result "   - 2PXE Service process is $($2pxeProcess.Name) (http.sys), checking http.sys registrations"
+            foreach ($block in $netshblocks) {
+                if ($block -match "HTTPS://") {
+                    # Extract process ID from the Processes section
+                    $pidMatch = [regex]::Match($block, 'ID:\s+(\d+),\s+image:.*?2Pint\.2pxe\.Service')
+                    # Extract all HTTPS URLs from Registered URLs section
+                    $urlMatches = [regex]::Matches($block, 'HTTPS://[^/]+:(\d+)/')
+
+                    # If we found our process ID and our URLs exist, extract the ports
+                    if ($pidMatch.Success -and $urlMatches.Count -gt 0) {
+                        foreach ($urlMatch in $urlMatches) {
+                            $2pxeHttpsPorts += $urlMatch.Groups[1].Value
+                        }
                     }
                 }
             }
@@ -167,13 +271,19 @@ if ($2PXEPortChecks) {
                 Write-Result "   - 2PXE Service listening on default HTTPS port 8050"
             }
             else {
-                Write-Result "   - 2PXE Service is NOT on default port 8050, currently listening on HTTPS port(s): $($2pxeHttpsPorts -join ', ')" -LogLevel 2
+                Write-Result "   - 2PXE Service is NOT on default port 8050" -LogLevel 2
             }
-            # Report any additional non-default ports
-            $nonDefaultPorts = $2pxeHttpsPorts | Where-Object { $_ -ne '8050' }
-            if ($nonDefaultPorts) {
-                Write-Result "   - 2PXE Service also listening on non-default HTTPS port(s): $($nonDefaultPorts -join ', ')" -LogLevel 2
+            if ($2pxeHttpsPorts -contains '8049') {
+                Write-Result "   - 2PXE Service listening on default HTTP port 8049"
             }
+            # Report non-default ports
+            $otherPorts = $2pxeHttpsPorts | Where-Object { $_ -ne '8050' -and $_ -ne '8049'}
+            if ($otherPorts) {
+                Write-Result "   - 2PXE Service listening on non-default port(s): $($otherPorts -join ', ')" -LogLevel 2        
+            }
+        }
+        elseif ($2pxeIsKestrel) {
+            Write-Result "   - 2PXE Service is running but not listening on any TCP port" -LogLevel 2
         }
         else {
             Write-Result "   - 2PXE Service is running but not found on any HTTPS port in http.sys" -LogLevel 2
@@ -220,8 +330,31 @@ if ($2PXEChecks) {
         }
     }
 
-    if ($2PXEPortChecks) {
-        # Verify that the certificate bound to 2PXE HTTPS port(s) is trusted by the 2Pint root certificate
+    if ($2PXEPortChecks -and $2pxeIsKestrel) {
+        # TwoPint.TwoPxe.Service uses Kestrel - the certificate is not in the http.sys sslcert table,
+        # so perform a TLS handshake against port 8050 and inspect the certificate Kestrel presents
+        $2pxePort = '8050'
+        try {
+            $presentedCert = Get-TlsServerCertificate -Port $2pxePort
+            Write-Result "   - Kestrel SSL certificate presented on port $2pxePort (Hash: $($presentedCert.Thumbprint))"
+
+            $boundCert = Get-ChildItem -Path Cert:\LocalMachine\My | Where-Object { $_.Thumbprint -eq $presentedCert.Thumbprint }
+            if ($boundCert) {
+                Write-Result "   - Port $2pxePort certificate found in LocalMachine\My store"
+            }
+            else {
+                Write-Result "   - Port $2pxePort certificate not found in LocalMachine\My store (may be loaded from a file by the Kestrel configuration)" -LogLevel 2
+                $boundCert = $presentedCert
+            }
+            Test-2PintCertificateTrust -Certificate $boundCert -Port $2pxePort -RootCert $2PintRootCert
+        }
+        catch {
+            $errMsg = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+            Write-Result "   - Unable to retrieve Kestrel SSL certificate on port $($2pxePort): $errMsg" -LogLevel 3
+        }
+    }
+    elseif ($2PXEPortChecks) {
+        # 2Pint.2pxe.Service uses http.sys - verify the certificate bound to 2PXE HTTPS port(s) via netsh sslcert
         $2pxeCertPorts = if ($2pxeHttpsPorts.Count -gt 0) { $2pxeHttpsPorts } else { @('8050') }
         foreach ($2pxePort in $2pxeCertPorts) {
             $sslCertOutput = netsh http show sslcert ipport=0.0.0.0:$2pxePort
@@ -233,32 +366,7 @@ if ($2PXEChecks) {
                 # Look up the bound certificate in the personal store
                 $boundCert = Get-ChildItem -Path Cert:\LocalMachine\My | Where-Object { $_.Thumbprint -eq $boundCertHash }
                 if ($boundCert) {
-                    if ($2PintRootCert) {
-                        # Build the certificate chain and check if the 2Pint root cert is in the chain
-                        $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
-                        $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
-                        $chainBuilt = $chain.Build($boundCert)
-                        $trustedByRoot = $false
-                        foreach ($element in $chain.ChainElements) {
-                            if ($element.Certificate.Thumbprint -eq $2PintRootCert.Thumbprint) {
-                                $trustedByRoot = $true
-                                break
-                            }
-                        }
-                        if ($trustedByRoot) {
-                            Write-Result "   - Port $2pxePort certificate is trusted by the 2Pint root certificate"
-                            Write-Result "   - Certificate Name: $($boundCert.Subject), Issuer: $($boundCert.Issuer), Expiration: $($boundCert.NotAfter)"
-                        }
-                        else {
-                            Write-Result "   - Port $2pxePort certificate is NOT trusted by the 2Pint root certificate" -LogLevel 3
-                            if (-not $chainBuilt) {
-                                Write-Result "   - Certificate chain errors: $($chain.ChainStatus | ForEach-Object { $_.StatusInformation })" -LogLevel 3
-                            }
-                        }
-                    }
-                    else {
-                        Write-Result "   - Cannot verify trust chain for port $2pxePort, 2Pint root certificate not available" -LogLevel 2
-                    }
+                    Test-2PintCertificateTrust -Certificate $boundCert -Port $2pxePort -RootCert $2PintRootCert
                 }
                 else {
                     Write-Result "   - Could not find bound certificate for port $2pxePort in LocalMachine\My store" -LogLevel 3
@@ -304,7 +412,7 @@ if ($iPXEPortChecks) {
         $udpEndpoint516 = Get-NetUDPEndpoint -LocalPort 516 -ErrorAction Stop
         [array]$port516 = Get-Process -Id $udpEndpoint516.OwningProcess
         foreach ($port in $port516) {
-            if ($port.Name -eq "iPXEAnywhere.Service") {
+            if ($port.Name -in "iPXEAnywhere.Service","TwoPint.iPXEAnywhere.Service") {
                 Write-Result "   - iPXE WS Service listening on port 516 (SYSLOG)"
             }
             else {
@@ -316,21 +424,33 @@ if ($iPXEPortChecks) {
         Write-Result "   - Nothing listening on UDP port 516 (SYSLOG)" -LogLevel 1
     }
 
-    #Get process from http.sys - find what HTTPS ports the iPXE WS service is listening on
-    $iPXEProcess = Get-Process -Name "iPXEAnywhere.Service","TwoPint.iPXEAnywhere.Service" -ErrorAction SilentlyContinue
+    #Find what HTTPS ports the iPXE WS service is listening on
+    # iPXEAnywhere.Service registers its HTTPS URLs with http.sys
+    # TwoPint.iPXEAnywhere.Service (4.x) hosts HTTPS in Kestrel, which does not use http.sys
+    $iPXEProcess = Get-Process -Name "iPXEAnywhere.Service","TwoPint.iPXEAnywhere.Service" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $iPXEIsKestrel = $false
     $iPXEHttpsPorts = @()
     if ($iPXEProcess) {
-        foreach ($block in $netshblocks) {
-            if ($block -match "HTTPS://") {
-                # Extract process ID from the Processes section
-                $pidMatch = [regex]::Match($block, 'ID:\s+(\d+),\s+image:.*?iPXEAnywhere\.Service')
-                # Extract all HTTPS URLs from Registered URLs section
-                $urlMatches = [regex]::Matches($block, 'HTTPS://[^/]+:(\d+)/')
-                
-                # If we found our process ID and our URLs exist, extract the ports
-                if ($pidMatch.Success -and $urlMatches.Count -gt 0) {
-                    foreach ($urlMatch in $urlMatches) {
-                        $iPXEHttpsPorts += $urlMatch.Groups[1].Value
+        if ($iPXEProcess.Name -eq "TwoPint.iPXEAnywhere.Service") {
+            $iPXEIsKestrel = $true
+            Write-Result "   - iPXE WS Service process is $($iPXEProcess.Name) (Kestrel), checking TCP listeners"
+            $iPXEHttpsPorts = @(Get-NetTCPConnection -State Listen -OwningProcess $iPXEProcess.Id -ErrorAction SilentlyContinue |
+                Select-Object -ExpandProperty LocalPort -Unique | Sort-Object | ForEach-Object { "$_" })
+        }
+        else {
+            Write-Result "   - iPXE WS Service process is $($iPXEProcess.Name) (http.sys), checking http.sys registrations"
+            foreach ($block in $netshblocks) {
+                if ($block -match "HTTPS://") {
+                    # Extract process ID from the Processes section
+                    $pidMatch = [regex]::Match($block, 'ID:\s+(\d+),\s+image:.*?iPXEAnywhere\.Service')
+                    # Extract all HTTPS URLs from Registered URLs section
+                    $urlMatches = [regex]::Matches($block, 'HTTPS://[^/]+:(\d+)/')
+
+                    # If we found our process ID and our URLs exist, extract the ports
+                    if ($pidMatch.Success -and $urlMatches.Count -gt 0) {
+                        foreach ($urlMatch in $urlMatches) {
+                            $iPXEHttpsPorts += $urlMatch.Groups[1].Value
+                        }
                     }
                 }
             }
@@ -351,6 +471,9 @@ if ($iPXEPortChecks) {
                 Write-Result "   - iPXE WS Service also listening on non-default HTTPS port(s): $($nonDefault -join ', ')" -LogLevel 2
             }
         }
+        elseif ($iPXEIsKestrel) {
+            Write-Result "   - iPXE WS Service is running but not listening on any TCP port" -LogLevel 2
+        }
         else {
             Write-Result "   - iPXE WS Service is running but not found on any HTTPS port in http.sys" -LogLevel 2
         }
@@ -364,51 +487,52 @@ if ($iPXEPortChecks) {
         $2PintRootCert = Get-ChildItem -Path Cert:\LocalMachine\Root | Where-Object { $_.Issuer -match "2PintSoftware\.com" -or $_.Issuer -match "2Pint iPXE Root CA" }
     }
 
-    # Verify SSL certificates bound to iPXE HTTPS port(s)
-    $iPXECertPorts = if ($iPXEHttpsPorts.Count -gt 0) { $iPXEHttpsPorts } else { @('8051', '8052') }
-    foreach ($iPXEPort in $iPXECertPorts) {
-        $sslCertOutput = netsh http show sslcert ipport=0.0.0.0:$iPXEPort
-        $certHashMatch = [regex]::Match(($sslCertOutput -join "`n"), 'Certificate Hash\s*:\s*([0-9a-fA-F]+)')
-        if ($certHashMatch.Success) {
-            $boundCertHash = $certHashMatch.Groups[1].Value
-            Write-Result "   - SSL certificate bound to port $iPXEPort (Hash: $boundCertHash)"
+    if ($iPXEIsKestrel) {
+        # TwoPint.iPXEAnywhere.Service uses Kestrel - the certificates are not in the http.sys sslcert table,
+        # so perform a TLS handshake against ports 8051 and 8052 and inspect the certificate Kestrel presents
+        foreach ($iPXEPort in @('8051', '8052')) {
+            try {
+                $presentedCert = Get-TlsServerCertificate -Port $iPXEPort
+                Write-Result "   - Kestrel SSL certificate presented on port $iPXEPort (Hash: $($presentedCert.Thumbprint))"
 
-            # Look up the bound certificate in the personal store
-            $boundCert = Get-ChildItem -Path Cert:\LocalMachine\My | Where-Object { $_.Thumbprint -eq $boundCertHash }
-            if ($boundCert) {
-                if ($2PintRootCert) {
-                    # Build the certificate chain and check if the 2Pint root cert is in the chain
-                    $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
-                    $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
-                    $chainBuilt = $chain.Build($boundCert)
-                    $trustedByRoot = $false
-                    foreach ($element in $chain.ChainElements) {
-                        if ($element.Certificate.Thumbprint -eq $2PintRootCert.Thumbprint) {
-                            $trustedByRoot = $true
-                            break
-                        }
-                    }
-                    if ($trustedByRoot) {
-                        Write-Result "   - Port $iPXEPort certificate is trusted by the 2Pint root certificate"
-                        Write-Result "   - Certificate Name: $($boundCert.Subject), Issuer: $($boundCert.Issuer), Expiration: $($boundCert.NotAfter)"
-                    }
-                    else {
-                        Write-Result "   - Port $iPXEPort certificate is NOT trusted by the 2Pint root certificate" -LogLevel 3
-                        if (-not $chainBuilt) {
-                            Write-Result "   - Certificate chain errors: $($chain.ChainStatus | ForEach-Object { $_.StatusInformation })" -LogLevel 3
-                        }
-                    }
+                $boundCert = Get-ChildItem -Path Cert:\LocalMachine\My | Where-Object { $_.Thumbprint -eq $presentedCert.Thumbprint }
+                if ($boundCert) {
+                    Write-Result "   - Port $iPXEPort certificate found in LocalMachine\My store"
                 }
                 else {
-                    Write-Result "   - Cannot verify trust chain for port $iPXEPort, 2Pint root certificate not available" -LogLevel 2
+                    Write-Result "   - Port $iPXEPort certificate not found in LocalMachine\My store (may be loaded from a file by the Kestrel configuration)" -LogLevel 2
+                    $boundCert = $presentedCert
+                }
+                Test-2PintCertificateTrust -Certificate $boundCert -Port $iPXEPort -RootCert $2PintRootCert
+            }
+            catch {
+                $errMsg = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+                Write-Result "   - Unable to retrieve Kestrel SSL certificate on port $($iPXEPort): $errMsg" -LogLevel 3
+            }
+        }
+    }
+    else {
+        # iPXEAnywhere.Service uses http.sys - verify the certificate bound to iPXE HTTPS port(s) via netsh sslcert
+        $iPXECertPorts = if ($iPXEHttpsPorts.Count -gt 0) { $iPXEHttpsPorts } else { @('8051', '8052') }
+        foreach ($iPXEPort in $iPXECertPorts) {
+            $sslCertOutput = netsh http show sslcert ipport=0.0.0.0:$iPXEPort
+            $certHashMatch = [regex]::Match(($sslCertOutput -join "`n"), 'Certificate Hash\s*:\s*([0-9a-fA-F]+)')
+            if ($certHashMatch.Success) {
+                $boundCertHash = $certHashMatch.Groups[1].Value
+                Write-Result "   - SSL certificate bound to port $iPXEPort (Hash: $boundCertHash)"
+
+                # Look up the bound certificate in the personal store
+                $boundCert = Get-ChildItem -Path Cert:\LocalMachine\My | Where-Object { $_.Thumbprint -eq $boundCertHash }
+                if ($boundCert) {
+                    Test-2PintCertificateTrust -Certificate $boundCert -Port $iPXEPort -RootCert $2PintRootCert
+                }
+                else {
+                    Write-Result "   - Could not find bound certificate for port $iPXEPort in LocalMachine\My store" -LogLevel 3
                 }
             }
             else {
-                Write-Result "   - Could not find bound certificate for port $iPXEPort in LocalMachine\My store" -LogLevel 3
+                Write-Result "   - No SSL certificate bound to port $iPXEPort" -LogLevel 3
             }
-        }
-        else {
-            Write-Result "   - No SSL certificate bound to port $iPXEPort" -LogLevel 3
         }
     }
 }
@@ -524,7 +648,7 @@ if ($iPXEChecks) {
 if ($2PXEChecks) {
     Write-Result "2PXE Firewall Rules"
     try {
-        $2PXEFirewallRule67 = Get-NetFirewallRule -DisplayName "2Pint Software 2PXE - DHCP Udp Ports:67" -ErrorAction stop
+        $2PXEFirewallRule67 = Get-NetFirewallRule -DisplayName "2Pint Software 2PXE - DHCP*" -ErrorAction stop
         Write-Result "   - 2PXE Firewall rule for DHCP UDP port 67"
         if ($port8050Process -and $2PXEPortChecks) {
             if ($(($2PXEFirewallRule67 | Get-NetFirewallApplicationFilter).Program) -eq $port8050Process.Path) {
@@ -537,11 +661,11 @@ if ($2PXEChecks) {
 
     }
     catch {
-        Write-Result "Missing Rule: 2Pint Software 2PXE - DHCP Udp Ports:67" -LogLevel 3
+        Write-Result "Missing Rule: 2Pint Software 2PXE - DHCP" -LogLevel 3
     }
 
     try {
-        $2PXEFirewallRule69 = Get-NetFirewallRule -DisplayName "2Pint Software 2PXE - TFTP Udp Ports:69" -ErrorAction stop
+        $2PXEFirewallRule69 = Get-NetFirewallRule -DisplayName "2Pint Software 2PXE - TFTP*" -ErrorAction stop
         Write-Result "   - 2PXE Firewall rule for TFTP UDP port 69"
         if ($port8050Process -and $2PXEPortChecks) {
             if ($(($2PXEFirewallRule69 | Get-NetFirewallApplicationFilter).Program) -eq $port8050Process.Path) {
@@ -554,11 +678,11 @@ if ($2PXEChecks) {
 
     }
     catch {
-        Write-Result "Missing Rule: 2Pint Software 2PXE - TFTP Udp Ports:69" -LogLevel 3
+        Write-Result "Missing Rule: 2Pint Software 2PXE - TFTP" -LogLevel 3
     }
 
     try {
-        $2PXEFirewallRule4011 = Get-NetFirewallRule -DisplayName "2Pint Software 2PXE - PXE Udp Ports:4011" -ErrorAction stop
+        $2PXEFirewallRule4011 = Get-NetFirewallRule -DisplayName "2Pint Software 2PXE - PXE*" -ErrorAction stop
         Write-Result "   - 2PXE Firewall rule for PXE UDP port 4011"
         if ($port8050Process -and $2PXEPortChecks) {
             if ($(($2PXEFirewallRule4011 | Get-NetFirewallApplicationFilter).Program) -eq $port8050Process.Path) {
@@ -571,34 +695,34 @@ if ($2PXEChecks) {
 
     }
     catch {
-        Write-Result "Missing Rule: 2Pint Software 2PXE - PXE Udp Ports:4011" -LogLevel 3
+        Write-Result "Missing Rule: 2Pint Software 2PXE - PXE" -LogLevel 3
     }
 
     try {
-        $2PXEFirewallRule8050 = Get-NetFirewallRule -DisplayName "2Pint Software 2PXE - HTTP Tcp Ports:8050" -ErrorAction stop
+        $2PXEFirewallRule8050 = Get-NetFirewallRule -DisplayName "2Pint Software 2PXE - HTTPS","2Pint Software 2PXE - HTTP Tcp Ports:8050" -ErrorAction SilentlyContinue
         Write-Result "   - 2PXE Firewall rule for HTTP UDP port 8050"
     }
     catch {
-        Write-Result "Missing Rule: 2Pint Software 2PXE - DHCP Udp Ports:67" -LogLevel 3
+        Write-Result "Missing Rule: 2Pint Software 2PXE - HTTP(s)" -LogLevel 3
     }
 }
 
 if ($iPXEChecks) {
     Write-Result "iPXE Firewall Rules"
     try {
-        $iPXEFirewallRule8051 = Get-NetFirewallRule -DisplayName "2Pint Software iPXE WebService iPXE endpoint - HTTP(s) Tcp Ports:8051" -ErrorAction stop
-        Write-Result "   - iPXE Firewall rule for HTTP TCP port 8051"
+        $iPXEFirewallRule8051 = Get-NetFirewallRule -DisplayName "2Pint Software iPXE WebService iPXE endpoint - HTTP(s)*" -ErrorAction stop
+        Write-Result "   - iPXE WS Firewall rule for iPXE endpoint"
     }
     catch {
-        Write-Result "Missing Rule: 2Pint Software iPXE WebService iPXE endpoint - HTTP(s) Tcp Ports:8051" -LogLevel 3
+        Write-Result "Missing Rule: 2Pint Software iPXE WebService iPXE endpoint" -LogLevel 3
     }
     
     try {
-        $iPXEFirewallRule8052 = Get-NetFirewallRule -DisplayName "2Pint Software iPXE WebService Admin endpoint - HTTP(s)  Tcp Ports:8052" -ErrorAction stop
-        Write-Result "   - iPXE Firewall rule for HTTP TCP port 8052"
+        $iPXEFirewallRule8052 = Get-NetFirewallRule -DisplayName "2Pint Software iPXE WebService Admin endpoint - HTTP(s)*" -ErrorAction stop
+        Write-Result "   - iPXE WS Firewall rule for Admin endpoint"
     }
     catch {
-        Write-Result "Missing Rule: 2Pint Software iPXE WebService Admin endpoint - HTTP(s)  Tcp Ports:8052" -LogLevel 3
+        Write-Result "Missing Rule: 2Pint Software iPXE WebService Admin endpoint" -LogLevel 3
     }
 }
 
